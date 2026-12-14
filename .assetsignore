@@ -1,2 +1,7 @@
 .git
 .wrangler
+.assetsignore
+CLAUDE.md
+masking.md
+README.md
+wrangler.toml

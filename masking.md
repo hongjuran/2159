@@ -39,9 +39,16 @@ js/xlsx.full.min.js         SheetJS 0.18.5 (엑셀)
 assets/fonts/               Pretendard Light/Medium/SemiBold/Bold woff2 (Regular 없음)
 assets/favicon*             펭귄 파비콘
 wrangler.toml               Cloudflare Workers 정적 에셋 배포 설정 (name = 0718msyumin)
-.assetsignore               .git, .wrangler 업로드 제외 (빠지면 .git이 공개됨!)
+.assetsignore               사이트 업로드 제외 목록 (아래 참고)
 _headers                    캐시 정책 (벤더 라이브러리 1년, app.js/css 5분, html 0)
+CLAUDE.md                   새 Claude Code 세션이 자동으로 읽는 파일 → 이 문서를 먼저 읽도록 안내
+masking.md                  이 문서
 ```
+
+**저장소 루트 전체가 사이트로 배포됩니다.** 사이트에 올리면 안 되는 파일은 `.assetsignore`에 넣어야 합니다.
+현재 제외: `.git`, `.wrangler`, `.assetsignore`, `CLAUDE.md`, `masking.md`, `README.md`, `wrangler.toml`.
+`_headers`는 Cloudflare가 캐시 규칙으로 읽어야 하므로 제외하지 않음 (민감 정보 없음).
+제외해도 git 저장소에는 남아 있으므로 새 세션에서 참고하는 데 지장 없음.
 
 ---
 
@@ -133,7 +140,8 @@ OCR은 해상도·레이아웃에 매우 민감합니다. **설정을 바꾸면 
 - **프로덕션 브랜치를 `claude/resident-id-masking-web-evg5r6`로 지정해야 함** (기본 `branch-me`에는 파일이 없어 실패했었음)
 - `wrangler.toml`의 `name`과 대시보드 프로젝트 이름이 같아야 함 (`0718msyumin`)
 - 캐시: `app.js`/`style.css` 5분 → 배포 직후 반영 안 보이면 강력 새로고침(Ctrl+Shift+R)
-- 저장소가 퍼블릭이라 사이트도 누구나 접근 가능. 제한하려면 Cloudflare Access 설정 (아직 미설정)
+- 사이트는 저장소 공개 여부와 무관하게 누구나 접근 가능. 제한하려면 Cloudflare Access 설정 (아직 미설정)
+- 저장소를 비공개로 바꿔도 배포·자동 재배포에는 영향 없음 (Cloudflare GitHub 앱 권한 유지). 배포 실패 시 GitHub Settings → Applications에서 Cloudflare 앱의 저장소 접근 권한 확인
 - 커스텀 도메인 미연결
 
 ---
