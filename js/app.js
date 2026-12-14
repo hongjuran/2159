@@ -5,7 +5,27 @@
   const PDF_EXTENSIONS = ["pdf"];
   const ALL_EXTENSIONS = [...TEXT_EXTENSIONS, ...EXCEL_EXTENSIONS, ...IMAGE_EXTENSIONS, ...PDF_EXTENSIONS];
 
-  const PDF_RENDER_SCALE = 2;
+  // Tesseract's accuracy (and even its ability to complete at all) is
+  // tuned around a particular resolution range, not "more pixels is
+  // always better". A page rendered far above that — e.g. a 300dpi scan
+  // multiplied by a further fixed render scale — can make Tesseract's
+  // LSTM line recognizer fail outright ("Image too small to scale!!" /
+  // "Line cannot be recognized!!" on regions it mis-segments), silently
+  // returning zero text for that page. Rather than a fixed render scale,
+  // target a pixel budget that's been validated to work well (roughly a
+  // standard A4 scan rendered at 2x), scaling up low-res sources and
+  // down oversized ones to land near it.
+  const OCR_TARGET_PIXELS = 2_200_000;
+  const OCR_MIN_SCALE = 0.4;
+  const OCR_MAX_SCALE = 3;
+
+  function computeOcrScale(nativeWidth, nativeHeight) {
+    const nativePixels = nativeWidth * nativeHeight;
+    if (!nativePixels) return 1;
+    const scale = Math.sqrt(OCR_TARGET_PIXELS / nativePixels);
+    return Math.min(Math.max(scale, OCR_MIN_SCALE), OCR_MAX_SCALE);
+  }
+
   const REDACTION_PADDING = 4;
 
   const DOWNLOAD_ICON_SVG =
@@ -517,23 +537,34 @@
 
   async function processImageFile(file) {
     const drawable = await loadFileAsDrawable(file);
-    const { width, height } = drawableSize(drawable);
+    const { width: nativeWidth, height: nativeHeight } = drawableSize(drawable);
+    // OCR runs on a copy resized to the validated working resolution;
+    // the redaction itself is drawn on a native-size canvas so the
+    // downloaded image keeps the original resolution.
+    const scale = computeOcrScale(nativeWidth, nativeHeight);
+    const ocrCanvas = document.createElement("canvas");
+    ocrCanvas.width = Math.round(nativeWidth * scale);
+    ocrCanvas.height = Math.round(nativeHeight * scale);
+    ocrCanvas.getContext("2d").drawImage(drawable, 0, 0, ocrCanvas.width, ocrCanvas.height);
+
     const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
+    canvas.width = nativeWidth;
+    canvas.height = nativeHeight;
     const ctx = canvas.getContext("2d");
-    ctx.drawImage(drawable, 0, 0, width, height);
+    ctx.drawImage(drawable, 0, 0, nativeWidth, nativeHeight);
 
     const worker = await getOcrWorker();
     setProgress("문자 인식 중...");
-    const { data } = await worker.recognize(canvas);
+    const { data } = await worker.recognize(ocrCanvas);
     const boxes = findRedactionBoxes(data.lines || []);
 
     setProgress("손글씨 숫자 확인 중...");
-    const handwrittenBoxes = await findHandwrittenBoxes(canvas, data.lines || []);
+    const handwrittenBoxes = await findHandwrittenBoxes(ocrCanvas, data.lines || []);
     handwrittenBoxes.forEach((h) => boxes.push(h.box));
 
-    boxes.forEach((b) => drawRedactionBox(ctx, b));
+    boxes.forEach((b) =>
+      drawRedactionBox(ctx, { x0: b.x0 / scale, y0: b.y0 / scale, x1: b.x1 / scale, y1: b.y1 / scale })
+    );
     setProgress(null);
 
     const blob = await canvasToBlob(canvas, "image/png");
@@ -601,7 +632,9 @@
       setProgress(`${pagePrefix}렌더링 중...`);
 
       const page = await pdfDoc.getPage(pageNum);
-      const viewport = page.getViewport({ scale: PDF_RENDER_SCALE });
+      const baseViewport = page.getViewport({ scale: 1 });
+      const renderScale = computeOcrScale(baseViewport.width, baseViewport.height);
+      const viewport = page.getViewport({ scale: renderScale });
       const canvas = document.createElement("canvas");
       canvas.width = viewport.width;
       canvas.height = viewport.height;
@@ -633,8 +666,8 @@
       const pngBlob = await canvasToBlob(canvas, "image/png");
       const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
       const pngImage = await outPdf.embedPng(pngBytes);
-      const pageWidthPt = viewport.width / PDF_RENDER_SCALE;
-      const pageHeightPt = viewport.height / PDF_RENDER_SCALE;
+      const pageWidthPt = viewport.width / renderScale;
+      const pageHeightPt = viewport.height / renderScale;
       const outPage = outPdf.addPage([pageWidthPt, pageHeightPt]);
       outPage.drawImage(pngImage, { x: 0, y: 0, width: pageWidthPt, height: pageHeightPt });
 
