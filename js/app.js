@@ -12,9 +12,15 @@
   // LSTM line recognizer fail outright ("Image too small to scale!!" /
   // "Line cannot be recognized!!" on regions it mis-segments), silently
   // returning zero text for that page. Rather than a fixed render scale,
-  // target a pixel budget that's been validated to work well (roughly a
-  // standard A4 scan rendered at 2x), scaling up low-res sources and
-  // down oversized ones to land near it.
+  // target a pixel budget (~2.2MP) that reads high-res scans reliably,
+  // scaling oversized sources down and low-res ones up to land near it.
+  //
+  // No single size works for every page, though: on a real mixed
+  // document, a 72dpi page misread 3 of 12 rows at ~2.2MP but read all
+  // 12 at 3x, while a 300dpi page read 10/10 at ~2.2MP and 0/10 at
+  // ~4.5MP. So a page that had to be upscaled also gets a second OCR
+  // pass at OCR_MAX_SCALE, and the two passes' matches are combined
+  // (see ocrRedactionBoxes).
   const OCR_TARGET_PIXELS = 2_200_000;
   const OCR_MIN_SCALE = 0.4;
   const OCR_MAX_SCALE = 3;
@@ -112,6 +118,37 @@
     return matches;
   }
 
+  // OCR on blurry/low-res scans swaps digits for look-alike characters
+  // ("G41009-1011716" for 641009-...). Mapping is one char to one char so
+  // match offsets still line up with the original word boxes.
+  const LOOKALIKE_DIGITS = {
+    O: "0", o: "0", D: "0", Q: "0",
+    I: "1", l: "1", i: "1", "|": "1", "ㅣ": "1",
+    Z: "2", z: "2",
+    S: "5", s: "5",
+    G: "6", b: "6",
+    B: "8",
+    g: "9", q: "9",
+  };
+  const LOOKALIKE_MIN_REAL_DIGITS = 9;
+
+  function normalizeLookalikes(text) {
+    let out = "";
+    for (const ch of text) out += LOOKALIKE_DIGITS[ch] || ch;
+    return out;
+  }
+
+  // Exact match first; only fall back to look-alike substitution when the
+  // text is already mostly digits, so ordinary words can't turn into a
+  // false "number" by coincidence.
+  function findMatchRangesOcr(text) {
+    const direct = findMatchRanges(text);
+    if (direct.length > 0) return direct;
+    const realDigits = (text.match(/\d/g) || []).length;
+    if (realDigits < LOOKALIKE_MIN_REAL_DIGITS) return direct;
+    return findMatchRanges(normalizeLookalikes(text));
+  }
+
   function interpolateBBox(bbox, textLength, start, end) {
     const len = textLength || 1;
     const width = bbox.x1 - bbox.x0;
@@ -161,7 +198,7 @@
             offset += words[idx].text.length;
           });
           const joined = idxs.map((idx) => words[idx].text).join(" ");
-          const ranges = findMatchRanges(joined);
+          const ranges = findMatchRangesOcr(joined);
           if (ranges.length === 0) continue;
 
           ranges.forEach((r) => {
@@ -187,6 +224,46 @@
       }
     });
     return boxes;
+  }
+
+  const OCR_SECOND_PASS_PIXELS = 4_600_000;
+
+  function scaleBox(b, f) {
+    return { x0: b.x0 * f, y0: b.y0 * f, x1: b.x1 * f, y1: b.y1 * f };
+  }
+
+  function boxesOverlap(a, b) {
+    return Math.min(a.x1, b.x1) > Math.max(a.x0, b.x0) && Math.min(a.y1, b.y1) > Math.max(a.y0, b.y0);
+  }
+
+  // OCRs a page/image via renderAt(scale) -> canvas and returns redaction
+  // boxes in base units (scale 1), plus the primary-pass canvas, scale
+  // and OCR lines for callers that draw on it / run the handwriting
+  // fallback. Pages that had to be upscaled get a second, larger pass
+  // whose extra matches are merged in; a failed second pass just adds
+  // nothing, so it can only catch more, never lose what the first found.
+  async function ocrRedactionBoxes(renderAt, baseWidth, baseHeight, progressPrefix) {
+    const worker = await getOcrWorker();
+    const scale = computeOcrScale(baseWidth, baseHeight);
+    const canvas = await renderAt(scale);
+    setProgress(`${progressPrefix}문자 인식 중...`);
+    const { data } = await worker.recognize(canvas);
+    const lines = data.lines || [];
+    const boxes = findRedactionBoxes(lines).map((b) => scaleBox(b, 1 / scale));
+
+    const hiScale = Math.min(OCR_MAX_SCALE, Math.sqrt(OCR_SECOND_PASS_PIXELS / (baseWidth * baseHeight)));
+    if (scale > 1 && hiScale > scale * 1.2) {
+      setProgress(`${progressPrefix}정밀 재확인 중...`);
+      const hiCanvas = await renderAt(hiScale);
+      const hi = await worker.recognize(hiCanvas);
+      findRedactionBoxes(hi.data.lines || [])
+        .map((b) => scaleBox(b, 1 / hiScale))
+        .forEach((b) => {
+          if (!boxes.some((a) => boxesOverlap(a, b))) boxes.push(b);
+        });
+    }
+
+    return { boxes, canvas, scale, lines };
   }
 
   function drawRedactionBox(ctx, bbox) {
@@ -231,7 +308,7 @@
       if (!looksLikeRrnLabel(lineText)) continue;
 
       const joined = words.map((w) => w.text).join(" ");
-      if (findMatchRanges(joined).length > 0) continue; // already handled as printed text
+      if (findMatchRangesOcr(joined).length > 0) continue; // already handled as printed text
 
       // A handwritten value sitting right after the label often gets
       // dragged into the same OCR "line" as garbled pseudo-words (OCR's
@@ -538,33 +615,29 @@
   async function processImageFile(file) {
     const drawable = await loadFileAsDrawable(file);
     const { width: nativeWidth, height: nativeHeight } = drawableSize(drawable);
-    // OCR runs on a copy resized to the validated working resolution;
-    // the redaction itself is drawn on a native-size canvas so the
-    // downloaded image keeps the original resolution.
-    const scale = computeOcrScale(nativeWidth, nativeHeight);
-    const ocrCanvas = document.createElement("canvas");
-    ocrCanvas.width = Math.round(nativeWidth * scale);
-    ocrCanvas.height = Math.round(nativeHeight * scale);
-    ocrCanvas.getContext("2d").drawImage(drawable, 0, 0, ocrCanvas.width, ocrCanvas.height);
+    // OCR runs on copies resized to working resolutions; the redaction
+    // itself is drawn on a native-size canvas so the downloaded image
+    // keeps the original resolution.
+    const renderAt = (s) => {
+      const c = document.createElement("canvas");
+      c.width = Math.round(nativeWidth * s);
+      c.height = Math.round(nativeHeight * s);
+      c.getContext("2d").drawImage(drawable, 0, 0, c.width, c.height);
+      return c;
+    };
+    const ocr = await ocrRedactionBoxes(renderAt, nativeWidth, nativeHeight, "");
+    const boxes = ocr.boxes;
+
+    setProgress("손글씨 숫자 확인 중...");
+    const handwrittenBoxes = await findHandwrittenBoxes(ocr.canvas, ocr.lines);
+    handwrittenBoxes.forEach((h) => boxes.push(scaleBox(h.box, 1 / ocr.scale)));
 
     const canvas = document.createElement("canvas");
     canvas.width = nativeWidth;
     canvas.height = nativeHeight;
     const ctx = canvas.getContext("2d");
     ctx.drawImage(drawable, 0, 0, nativeWidth, nativeHeight);
-
-    const worker = await getOcrWorker();
-    setProgress("문자 인식 중...");
-    const { data } = await worker.recognize(ocrCanvas);
-    const boxes = findRedactionBoxes(data.lines || []);
-
-    setProgress("손글씨 숫자 확인 중...");
-    const handwrittenBoxes = await findHandwrittenBoxes(ocrCanvas, data.lines || []);
-    handwrittenBoxes.forEach((h) => boxes.push(h.box));
-
-    boxes.forEach((b) =>
-      drawRedactionBox(ctx, { x0: b.x0 / scale, y0: b.y0 / scale, x1: b.x1 / scale, y1: b.y1 / scale })
-    );
+    boxes.forEach((b) => drawRedactionBox(ctx, b));
     setProgress(null);
 
     const blob = await canvasToBlob(canvas, "image/png");
@@ -649,13 +722,27 @@
         const lines = buildLinesFromPdfTextContent(textContent, viewport);
         boxes = findRedactionBoxes(lines);
       } else {
-        setProgress(`${pagePrefix}OCR 처리 중... (스캔된 페이지로 추정)`);
-        const worker = await getOcrWorker();
-        const { data } = await worker.recognize(canvas);
-        boxes = findRedactionBoxes(data.lines || []);
+        // The page is already rendered at the primary OCR scale (it's also
+        // the output canvas); render separately only for the second pass.
+        const renderAt = async (s) => {
+          if (s === renderScale) return canvas;
+          const vp = page.getViewport({ scale: s });
+          const c = document.createElement("canvas");
+          c.width = vp.width;
+          c.height = vp.height;
+          await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+          return c;
+        };
+        const ocr = await ocrRedactionBoxes(
+          renderAt,
+          baseViewport.width,
+          baseViewport.height,
+          `${pagePrefix}(스캔된 페이지) `
+        );
+        boxes = ocr.boxes.map((b) => scaleBox(b, renderScale));
 
         setProgress(`${pagePrefix}손글씨 숫자 확인 중...`);
-        const handwrittenBoxes = await findHandwrittenBoxes(canvas, data.lines || []);
+        const handwrittenBoxes = await findHandwrittenBoxes(canvas, ocr.lines);
         handwrittenCount += handwrittenBoxes.length;
         handwrittenBoxes.forEach((h) => boxes.push(h.box));
       }
