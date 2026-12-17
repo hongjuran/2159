@@ -47,10 +47,19 @@
           <div class="options">
             <label for="maskStyleSelect">텍스트/엑셀 마스킹 방법</label>
             <select id="maskStyleSelect">
+              <option value="block" selected>검정 블록 (901231-1██████)</option>
               <option value="asterisk">별표 (901231-1******)</option>
-              <option value="block">검정 블록 (901231-1██████)</option>
             </select>
           </div>
+        </div>
+
+        <div class="switch-row">
+          <button type="button" id="stampToggle" class="switch" role="switch" aria-checked="false">
+            <span class="switch__track" aria-hidden="true"><span class="switch__thumb"></span></span>
+            <span class="switch__label">대표자 개인정보 가리기</span>
+            <span class="switch__state" id="stampToggleState">OFF</span>
+          </button>
+          <p class="switch-hint">스캔 PDF/이미지에서 도장이 겹쳐 찍힌 주민등록번호까지 찾아 가립니다. 켜면 처리 시간이 조금 늘어날 수 있습니다.</p>
         </div>
 
         <button id="runBtn" class="run-btn" disabled>▶ 실행</button>

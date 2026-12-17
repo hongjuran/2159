@@ -54,6 +54,8 @@
   const fileNameList = document.getElementById("fileNameList");
   const encodingSelect = document.getElementById("encodingSelect");
   const maskStyleSelect = document.getElementById("maskStyleSelect");
+  const stampToggle = document.getElementById("stampToggle");
+  const stampToggleState = document.getElementById("stampToggleState");
   const runBtn = document.getElementById("runBtn");
   const progressText = document.getElementById("progressText");
 
@@ -146,7 +148,44 @@
     if (direct.length > 0) return direct;
     const realDigits = (text.match(/\d/g) || []).length;
     if (realDigits < LOOKALIKE_MIN_REAL_DIGITS) return direct;
-    return findMatchRanges(normalizeLookalikes(text));
+    const normalized = normalizeLookalikes(text);
+    const lookalike = findMatchRanges(normalized);
+    if (lookalike.length > 0) return lookalike;
+    return findBorderGluedRanges(normalized);
+  }
+
+  // A table's vertical rule touching a number is often read as part of
+  // it: "|950825-1348219" comes back as "1950825-1348219", which has 7
+  // digits before the dash and so fails the RRN pattern. As a last
+  // resort, allow exactly one stray rule-like character glued to the
+  // start or end of a token. Runs on look-alike-normalized text (where
+  // | l I i ㅣ are already "1"); a dash is required so a genuinely
+  // longer run of digits can't match.
+  const RULE_CHAR = "[1!\\[\\]]";
+  const RRN_RULE_LEAD_REGEX = new RegExp(
+    `(?<!\\S)${RULE_CHAR}(\\d{6})([ \\t]{0,3}-[ \\t]{0,3})([1-8])\\d{6}(?!\\d)`,
+    "g"
+  );
+  const RRN_RULE_TRAIL_REGEX = new RegExp(
+    `(?<!\\d)(\\d{6})([ \\t]{0,3}-[ \\t]{0,3})([1-8])\\d{6}${RULE_CHAR}(?!\\S)`,
+    "g"
+  );
+
+  function findBorderGluedRanges(text) {
+    const ranges = [];
+    [
+      [RRN_RULE_LEAD_REGEX, 1],
+      [RRN_RULE_TRAIL_REGEX, 0],
+    ].forEach(([regex, lead]) => {
+      const re = new RegExp(regex.source, "g");
+      let m = re.exec(text);
+      while (m) {
+        const start = m.index + lead + m[1].length + m[2].length + m[3].length;
+        ranges.push({ start, end: start + 6 });
+        m = re.exec(text);
+      }
+    });
+    return ranges;
   }
 
   function interpolateBBox(bbox, textLength, start, end) {
@@ -251,19 +290,158 @@
     const lines = data.lines || [];
     const boxes = findRedactionBoxes(lines).map((b) => scaleBox(b, 1 / scale));
 
+    const addBoxes = (more) =>
+      more.forEach((b) => {
+        if (!boxes.some((a) => boxesOverlap(a, b))) boxes.push(b);
+      });
+
     const hiScale = Math.min(OCR_MAX_SCALE, Math.sqrt(OCR_SECOND_PASS_PIXELS / (baseWidth * baseHeight)));
+    let hiCanvas = null;
     if (scale > 1 && hiScale > scale * 1.2) {
       setProgress(`${progressPrefix}정밀 재확인 중...`);
-      const hiCanvas = await renderAt(hiScale);
+      hiCanvas = await renderAt(hiScale);
       const hi = await worker.recognize(hiCanvas);
-      findRedactionBoxes(hi.data.lines || [])
-        .map((b) => scaleBox(b, 1 / hiScale))
-        .forEach((b) => {
-          if (!boxes.some((a) => boxesOverlap(a, b))) boxes.push(b);
-        });
+      addBoxes(findRedactionBoxes(hi.data.lines || []).map((b) => scaleBox(b, 1 / hiScale)));
+    }
+
+    const stamps = isStampMaskingOn() ? findStampRegions(canvas).map((r) => scaleBox(r, 1 / scale)) : [];
+    if (stamps.length > 0) {
+      setProgress(`${progressPrefix}도장 아래 번호 확인 중...`);
+      const stampScale = Math.max(scale, hiScale);
+      const stampCanvas = hiCanvas || (stampScale === scale ? canvas : await renderAt(stampScale));
+      addBoxes(await ocrUnderStamps(worker, stampCanvas, stampScale, stamps));
     }
 
     return { boxes, canvas, scale, lines };
+  }
+
+  // Red seal stamps (도장) are often pressed right over a printed number,
+  // e.g. a representative's "강주선 / 660212-2154916" with the seal on
+  // top, and the red ink makes OCR misread it. For each red blob that is
+  // shaped like a stamp, crop a band around it, drop the red ink by
+  // keeping only the red channel (red ink -> white, black print stays
+  // black), and OCR that band alone with PSM 6 (a uniform text block).
+  // Measured on a real form: stamp-sized bands read the number correctly
+  // while a full-page-width band did not, so a couple of band widths
+  // (in stamp widths, left/right of the stamp) are tried and merged.
+  const STAMP_MIN_SIZE_RATIO = 0.03; // of page width, both sides
+  const STAMP_MAX_HEIGHT_RATIO = 0.2; // of page height; larger red areas are printed form, not a seal
+  const STAMP_MAX_PER_PAGE = 6;
+  const STAMP_BANDS = [
+    [4, 2],
+    [6, 3],
+  ];
+  const STAMP_CELL = 4;
+
+  function isRedInk(r, g, b) {
+    return r > 120 && r - g > 50 && r - b > 40;
+  }
+
+  // Returns stamp-like red blobs as boxes in the canvas's pixel units.
+  function findStampRegions(canvas) {
+    const W = canvas.width;
+    const H = canvas.height;
+    const px = canvas.getContext("2d").getImageData(0, 0, W, H).data;
+    const gw = Math.ceil(W / STAMP_CELL);
+    const gh = Math.ceil(H / STAMP_CELL);
+    const counts = new Uint16Array(gw * gh);
+    for (let y = 0; y < H; y += 1) {
+      const row = ((y / STAMP_CELL) | 0) * gw;
+      for (let x = 0; x < W; x += 1) {
+        const i = (y * W + x) * 4;
+        if (isRedInk(px[i], px[i + 1], px[i + 2])) counts[row + ((x / STAMP_CELL) | 0)] += 1;
+      }
+    }
+
+    // Connected components over red cells, bridging gaps of up to 2
+    // cells so a seal's thin strokes join into one blob.
+    const seen = new Uint8Array(gw * gh);
+    const regions = [];
+    for (let start = 0; start < counts.length; start += 1) {
+      if (counts[start] < 2 || seen[start]) continue;
+      seen[start] = 1;
+      const stack = [start];
+      let x0 = gw;
+      let y0 = gh;
+      let x1 = 0;
+      let y1 = 0;
+      while (stack.length > 0) {
+        const c = stack.pop();
+        const cx = c % gw;
+        const cy = (c / gw) | 0;
+        x0 = Math.min(x0, cx);
+        x1 = Math.max(x1, cx);
+        y0 = Math.min(y0, cy);
+        y1 = Math.max(y1, cy);
+        for (let dy = -2; dy <= 2; dy += 1) {
+          for (let dx = -2; dx <= 2; dx += 1) {
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+            const n = ny * gw + nx;
+            if (counts[n] >= 2 && !seen[n]) {
+              seen[n] = 1;
+              stack.push(n);
+            }
+          }
+        }
+      }
+      const box = {
+        x0: x0 * STAMP_CELL,
+        y0: y0 * STAMP_CELL,
+        x1: (x1 + 1) * STAMP_CELL,
+        y1: (y1 + 1) * STAMP_CELL,
+      };
+      const w = box.x1 - box.x0;
+      const h = box.y1 - box.y0;
+      if (w >= W * STAMP_MIN_SIZE_RATIO && h >= W * STAMP_MIN_SIZE_RATIO && h <= H * STAMP_MAX_HEIGHT_RATIO) {
+        regions.push(box);
+      }
+    }
+    return regions
+      .sort((a, b) => (b.x1 - b.x0) * (b.y1 - b.y0) - (a.x1 - a.x0) * (a.y1 - a.y0))
+      .slice(0, STAMP_MAX_PER_PAGE);
+  }
+
+  // `stamps` are in base units; returns redaction boxes in base units.
+  async function ocrUnderStamps(worker, source, sourceScale, stamps) {
+    const found = [];
+    await worker.setParameters({ tessedit_pageseg_mode: "6" });
+    try {
+      for (const stamp of stamps) {
+        const s = scaleBox(stamp, sourceScale);
+        const sw = s.x1 - s.x0;
+        const padY = (s.y1 - s.y0) * 0.2;
+        for (const [left, right] of STAMP_BANDS) {
+          const bx0 = Math.max(0, Math.round(s.x0 - sw * left));
+          const bx1 = Math.min(source.width, Math.round(s.x1 + sw * right));
+          const by0 = Math.max(0, Math.round(s.y0 - padY));
+          const by1 = Math.min(source.height, Math.round(s.y1 + padY));
+          if (bx1 <= bx0 || by1 <= by0) continue;
+          const band = document.createElement("canvas");
+          band.width = bx1 - bx0;
+          band.height = by1 - by0;
+          const bctx = band.getContext("2d");
+          bctx.drawImage(source, bx0, by0, band.width, band.height, 0, 0, band.width, band.height);
+          const img = bctx.getImageData(0, 0, band.width, band.height);
+          const d = img.data;
+          for (let i = 0; i < d.length; i += 4) {
+            d[i + 1] = d[i];
+            d[i + 2] = d[i];
+          }
+          bctx.putImageData(img, 0, 0);
+          const { data } = await worker.recognize(band);
+          findRedactionBoxes(data.lines || []).forEach((b) => {
+            const shifted = { x0: b.x0 + bx0, y0: b.y0 + by0, x1: b.x1 + bx0, y1: b.y1 + by0 };
+            const base = scaleBox(shifted, 1 / sourceScale);
+            if (!found.some((a) => boxesOverlap(a, base))) found.push(base);
+          });
+        }
+      }
+    } finally {
+      await worker.setParameters({ tessedit_pageseg_mode: "3" });
+    }
+    return found;
   }
 
   function drawRedactionBox(ctx, bbox) {
@@ -1181,6 +1359,18 @@
 
   runBtn.addEventListener("click", runMasking);
   downloadAllBtn.addEventListener("click", downloadAllResults);
+
+  // "대표자 개인정보 가리기": opt-in, because the extra pass around each
+  // seal stamp costs OCR time and only matters for stamped forms.
+  function isStampMaskingOn() {
+    return stampToggle.getAttribute("aria-checked") === "true";
+  }
+
+  stampToggle.addEventListener("click", () => {
+    const on = !isStampMaskingOn();
+    stampToggle.setAttribute("aria-checked", String(on));
+    stampToggleState.textContent = on ? "ON" : "OFF";
+  });
 
   memoToggleBtn.addEventListener("click", () => {
     const collapsed = memoBoards.classList.toggle("memo-boards--collapsed");
