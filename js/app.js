@@ -691,6 +691,35 @@
     });
   }
 
+  // A scanned page can still carry a little real text: a date stamp, a
+  // scanner's OCR layer, a header added by a PDF merge tool. Such a page
+  // must not be trusted to its text layer alone, or every number that
+  // exists only in the scan image is silently skipped. Any image at least
+  // this many source pixels is treated as possibly scanned content (a
+  // 72dpi A4 scan is ~500k px; logos and QR codes are far smaller).
+  const SCAN_IMAGE_MIN_PIXELS = 300_000;
+
+  async function pageHasScanSizedImage(page) {
+    const OPS = window.pdfjsLib.OPS;
+    const { fnArray, argsArray } = await page.getOperatorList();
+    for (let i = 0; i < fnArray.length; i += 1) {
+      const fn = fnArray[i];
+      const args = argsArray[i] || [];
+      let w = 0;
+      let h = 0;
+      if (fn === OPS.paintImageXObject) {
+        [, w, h] = args;
+      } else if (fn === OPS.paintInlineImageXObject || fn === OPS.paintImageMaskXObject) {
+        w = args[0] && args[0].width;
+        h = args[0] && args[0].height;
+      } else {
+        continue;
+      }
+      if ((w || 0) * (h || 0) >= SCAN_IMAGE_MIN_PIXELS) return true;
+    }
+    return false;
+  }
+
   async function processPdfFile(file) {
     const buffer = await readFileAsArrayBuffer(file);
     const pdfDoc = await window.pdfjsLib.getDocument({ data: buffer }).promise;
@@ -721,7 +750,8 @@
       if (hasText) {
         const lines = buildLinesFromPdfTextContent(textContent, viewport);
         boxes = findRedactionBoxes(lines);
-      } else {
+      }
+      if (!hasText || (await pageHasScanSizedImage(page))) {
         // The page is already rendered at the primary OCR scale (it's also
         // the output canvas); render separately only for the second pass.
         const renderAt = async (s) => {
@@ -739,7 +769,13 @@
           baseViewport.height,
           `${pagePrefix}(스캔된 페이지) `
         );
-        boxes = ocr.boxes.map((b) => scaleBox(b, renderScale));
+        // Text-layer matches (if any) come first; OCR only adds the ones
+        // the text layer didn't already cover.
+        ocr.boxes
+          .map((b) => scaleBox(b, renderScale))
+          .forEach((b) => {
+            if (!boxes.some((a) => boxesOverlap(a, b))) boxes.push(b);
+          });
 
         setProgress(`${pagePrefix}손글씨 숫자 확인 중...`);
         const handwrittenBoxes = await findHandwrittenBoxes(canvas, ocr.lines);
